@@ -142,6 +142,20 @@ vls_write_conf() {
            | if $warp and ($u | length) > 0 then [{type: "field", user: $u, outboundTag: "warp"}] else [] end))}
     }' >"$VLS_DIR/config.new.json"
   )
+    if [ -r "$VLS_DIR/custom-routing.json" ] && jq -e . "$VLS_DIR/custom-routing.json" >/dev/null 2>&1; then
+      jq --slurpfile cr "$VLS_DIR/custom-routing.json" --slurpfile cl "$VLS_DIR/clients.json" '
+        ([$cl[0][].name] as $all |
+         .outbounds += ($cr[0].outbounds // []) |
+         .routing.rules += [
+           ($cr[0].rules // [])[] |
+           if has("user") and (.user != null) then
+             (.user |= map(select(. as $u | $all | index($u)))) |
+             select((.user | length) > 0)
+           else . end
+         ])
+      ' "$VLS_DIR/config.new.json" >"$VLS_DIR/config.merged.json" && mv -f "$VLS_DIR/config.merged.json" "$VLS_DIR/config.new.json"
+    fi
+    chmod 600 "$VLS_DIR/config.new.json" "$VLS_DIR/clients.json" 2>/dev/null || true
   # Прокси для нейронок (модуль aiup): включён — вклеиваем выход и правила; настройка битая — стоп, ничего не меняем
   if declare -F aup_apply >/dev/null && ! aup_apply "$VLS_DIR/config.new.json"; then
     rm -f "${VLS_DIR:?}/config.new.json"; return 1
