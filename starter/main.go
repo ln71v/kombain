@@ -52,6 +52,7 @@ func main() {
 		fn   interface{}
 	}{
 		{"loginServer", a.login},
+		{"loginServerKey", a.loginKey},
 		{"trustHost", a.trustHost},
 		{"installBot", a.install},
 		{"installerState", func() (Snapshot, error) { return a.snapshot(), nil }},

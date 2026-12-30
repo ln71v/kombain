@@ -70,10 +70,56 @@ vls_get_bin() {
   vls_bin_ok && ok "Xray $VLS_VER скачан и проверен" || { err "Xray не запускается."; return 1; }
 }
 
+# Samolet owns the TLS multiplexer when both installers run on the same host.
+vls_samolet_nginx() {
+  [ -r /opt/samolet-ai/nginx.conf ] &&
+    docker ps --format '{{.Names}}' 2>/dev/null | grep -qx samolet-ai-nginx
+}
+
+# Modify only the managed SNI entries, validate before a graceful reload,
+# and restore the original file if nginx rejects the change.
+vls_samolet_map() (
+  local config=/opt/samolet-ai/nginx.conf tmp operation="${1:-add}"
+  exec 9>/run/lock/kombain-samolet-nginx.lock
+  flock -x 9 || return 1
+  tmp=$(mktemp -d) || return 1
+  trap 'rm -rf "$tmp"' EXIT
+  cp -p "$config" "$tmp/original" || return 1
+  python3 - "$config" "$tmp/candidate" "$operation" "${VLS_SNI:-}" "$VLS_INNER" <<'PYMAP'
+import pathlib, re, sys
+source, candidate, operation, sni, port = sys.argv[1:]
+text = pathlib.Path(source).read_text()
+marker = '# kombain-vless'
+lines = [line for line in text.splitlines() if not line.rstrip().endswith(marker)]
+header = '    map "$ssl_preread_server_name:$trusted" $backend {'
+if lines.count(header) != 1:
+    raise SystemExit('Samolet SNI map not found or ambiguous')
+if operation == 'add':
+    if not re.fullmatch(r'[A-Za-z0-9.-]+', sni) or not port.isdecimal():
+        raise SystemExit('Invalid VLESS SNI or inner port')
+    place = lines.index(header) + 1
+    entries = [f'        "{sni}:{trusted}" 127.0.0.1:{port}; {marker}' for trusted in ('0','1')]
+    lines[place:place] = entries
+elif operation != 'remove':
+    raise SystemExit('Unknown map operation')
+pathlib.Path(candidate).write_text('\n'.join(lines) + '\n')
+PYMAP
+  [ $? -eq 0 ] || { err "Не удалось подготовить карту Самолёта."; return 1; }
+  cp "$tmp/candidate" "$config" || return 1
+  if ! docker exec samolet-ai-nginx nginx -t >/dev/null 2>&1 ||
+     ! docker exec samolet-ai-nginx nginx -s reload >/dev/null 2>&1; then
+    cp "$tmp/original" "$config"
+    docker exec samolet-ai-nginx nginx -s reload >/dev/null 2>&1 || true
+    err "Самолёт не принял карту VLESS — исходный конфиг восстановлен."
+    return 1
+  fi
+)
+
 # Кто держит 443: our-nginx | free | <имя программы>
 vls_port443() {
   local o; o=$(port_owner 443 tcp)
   if [ -z "$o" ]; then echo free
+  elif [ "$o" = "nginx" ] && vls_samolet_nginx; then echo samolet-nginx
   elif grep -qx "kombain-nginx" <<<"$(docker ps --format '{{.Names}}' 2>/dev/null)" && [ "$o" = "nginx" ]; then echo our-nginx
   else echo "$o"; fi
 }
@@ -184,6 +230,7 @@ VLS_PUB='$VLS_PUB'
 VLS_SID='$VLS_SID'
 VLS_SNI='$VLS_SNI'
 VLS_MODE='$VLS_MODE'
+VLS_INNER='$VLS_INNER'
 VLS_ENDPOINT='$VLS_ENDPOINT'
 VLS_TARGET='${VLS_TARGET:-}'
 VLS_DOMAIN='${VLS_DOMAIN:-}'
@@ -193,6 +240,11 @@ EOF
 
 # Подключить Xray за движком: строка в карту SNI и перезагрузка nginx
 vls_nginx_map() {
+  if vls_samolet_nginx; then
+    vls_samolet_map add || return 1
+    ok "Самолёт отдаёт $VLS_SNI в VLESS"
+    return 0
+  fi
   local dir="$KB_HOME/aiproxy/nginx/sni.d"
   [ -d "$dir" ] || { err "Не нашёл карту движка ($dir)."; return 1; }
   if grep -qiE "^\.?${VLS_SNI//./\\.}\b" "$KB_SRC/data/ai-domains.txt" 2>/dev/null; then
@@ -259,6 +311,8 @@ vls_install_core() {
   local p443; p443=$(vls_port443)
   case "$p443" in
     free)      VLS_MODE=direct ;;
+    samolet-nginx) VLS_MODE=behind; VLS_INNER=9445
+               [ -z "$(port_owner "$VLS_INNER" tcp)" ] || { err "Порт $VLS_INNER занят."; return 1; } ;;
     our-nginx) VLS_MODE=behind
                [ -z "$(port_owner "$VLS_INNER" tcp)" ] || { err "Порт $VLS_INNER занят: $(port_owner "$VLS_INNER" tcp)"; return 1; } ;;
     *) err "Порт 443 занят программой «$p443» — это не Комбайн. Останови её или убери с 443 и запусти снова."; return 1 ;;
@@ -636,6 +690,7 @@ vls_remove_core() {
   vls_installed || { warn "VLESS не установлен."; return 0; }
   [ -f "$VLS_SITE/tgweb.caddy" ] && { err "Через VLESS работает Telegram WEB-прокси. Сначала убери его (✈️ Telegram)."; return 1; }
   vls_load_env
+  if vls_samolet_nginx; then vls_samolet_map remove || return 1; fi
   vls_site_remove   # сертификат не удаляем: им может пользоваться и другое (nginx, Telegram WEB Proxy)
   systemctl disable --now kombain-xray >/dev/null 2>&1
   rm -f /etc/systemd/system/kombain-xray.service "${KB_HOME:?}/aiproxy/nginx/sni.d/20-vless.map"

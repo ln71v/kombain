@@ -7,6 +7,7 @@ import (
 	"fmt"
 	"io"
 	"net"
+	"os"
 	"regexp"
 	"strconv"
 	"strings"
@@ -66,6 +67,7 @@ type installer struct {
 	// переподключиться, если связь оборвалась (на телефоне — пока человек в Telegram).
 	// На диск и в журнал не попадают.
 	host, user, pass string
+	signer           ssh.Signer
 }
 
 func newInstaller() *installer {
@@ -79,6 +81,7 @@ func (a *installer) close() {
 	c := a.client
 	a.client = nil
 	a.pass = ""
+	a.signer = nil
 	a.mu.Unlock()
 	if c != nil {
 		_ = c.Close()
@@ -105,6 +108,32 @@ func (a *installer) finish(g uint64, phase, message string) {
 }
 
 func (a *installer) login(host, user, pass string) error {
+	return a.loginWithSigner(host, user, pass, nil)
+}
+
+func (a *installer) loginKey(host, user, keyPath, passphrase string) error {
+	keyPath = strings.TrimSpace(keyPath)
+	if keyPath == "" {
+		return errors.New("Укажи путь к файлу SSH-ключа.")
+	}
+	data, err := os.ReadFile(keyPath)
+	if err != nil {
+		return errors.New("Не удалось прочитать файл SSH-ключа.")
+	}
+	defer clear(data)
+	var signer ssh.Signer
+	if passphrase == "" {
+		signer, err = ssh.ParsePrivateKey(data)
+	} else {
+		signer, err = ssh.ParsePrivateKeyWithPassphrase(data, []byte(passphrase))
+	}
+	if err != nil {
+		return errors.New("Не удалось открыть SSH-ключ. Проверь файл и пароль ключа.")
+	}
+	return a.loginWithSigner(host, user, "", signer)
+}
+
+func (a *installer) loginWithSigner(host, user, pass string, signer ssh.Signer) error {
 	host = strings.TrimSpace(host)
 	user = strings.TrimSpace(user)
 	if user == "" {
@@ -122,7 +151,7 @@ func (a *installer) login(host, user, pass string) error {
 	} else {
 		return errors.New("Введи IP сервера, который прислал хостер.")
 	}
-	if pass == "" {
+	if pass == "" && signer == nil {
 		return errors.New("Введи пароль от сервера.")
 	}
 	a.mu.Lock()
@@ -136,14 +165,14 @@ func (a *installer) login(host, user, pass string) error {
 	g := a.generation
 	a.busy = true
 	a.state = Snapshot{Phase: "connecting"}
-	a.host, a.user, a.pass = "", "", "" // новый вход — старые данные забываем
+	a.host, a.user, a.pass, a.signer = "", "", "", nil // новый вход — старые данные забываем
 	a.mu.Unlock()
 	if old != nil {
 		_ = old.Close()
 	}
 	go func() {
 		var hk *hostKeyErr
-		c, err := connect(host, user, pass, func(fp string) error {
+		c, err := connectWithSigner(host, user, pass, signer, func(fp string) error {
 			a.update(g, func(s *Snapshot) { s.Fingerprint = fp })
 			switch saved := a.known.get(host); saved {
 			case fp:
@@ -177,7 +206,7 @@ func (a *installer) login(host, user, pass string) error {
 			msg := "Не получилось зайти на сервер. Проверь параметры SSH и попробуй ещё раз."
 			switch {
 			case strings.Contains(err.Error(), "unable to authenticate"):
-				msg = "Неверный логин или пароль. Давай ещё раз."
+				msg = "Неверные данные SSH. Проверь пароль или ключ."
 			case errors.As(err, &nerr) || strings.Contains(err.Error(), "connect"):
 				msg = "Сервер не отвечает."
 				a.update(g, func(s *Snapshot) { s.ErrKind = "noconnect" })
@@ -198,7 +227,7 @@ func (a *installer) login(host, user, pass string) error {
 			return
 		}
 		a.client = c
-		a.host, a.user, a.pass = host, user, pass
+		a.host, a.user, a.pass, a.signer = host, user, pass, signer
 		a.busy = false
 		a.state.Phase = "telegram"
 		a.state.Network = org
@@ -230,21 +259,29 @@ func (a *installer) trustHost() error {
 // connect — check решает по отпечатку ключа, можно ли входить (nil — можно).
 // Проверка идёт до входа, поэтому на неподтверждённый сервер пароль не уходит.
 func connect(host, user, pass string, check func(fp string) error) (*ssh.Client, error) {
+	return connectWithSigner(host, user, pass, nil, check)
+}
+
+func connectWithSigner(host, user, pass string, signer ssh.Signer, check func(fp string) error) (*ssh.Client, error) {
 	if _, _, err := net.SplitHostPort(host); err != nil {
 		host = net.JoinHostPort(host, "22")
 	}
+	auth := []ssh.AuthMethod{
+		ssh.Password(pass),
+		ssh.KeyboardInteractive(func(_, _ string, q []string, _ []bool) ([]string, error) {
+			ans := make([]string, len(q))
+			for i := range ans {
+				ans[i] = pass
+			}
+			return ans, nil
+		}),
+	}
+	if signer != nil {
+		auth = []ssh.AuthMethod{ssh.PublicKeys(signer)}
+	}
 	cfg := &ssh.ClientConfig{
-		User: user,
-		Auth: []ssh.AuthMethod{
-			ssh.Password(pass),
-			ssh.KeyboardInteractive(func(_, _ string, q []string, _ []bool) ([]string, error) {
-				ans := make([]string, len(q))
-				for i := range ans {
-					ans[i] = pass
-				}
-				return ans, nil
-			}),
-		},
+		User:            user,
+		Auth:            auth,
 		HostKeyCallback: func(_ string, _ net.Addr, k ssh.PublicKey) error { return check(ssh.FingerprintSHA256(k)) },
 		Timeout:         20 * time.Second,
 	}
@@ -389,7 +426,7 @@ func (a *installer) install(token string) error {
 		a.mu.Unlock()
 		return errors.New("Подожди, выполняю предыдущий шаг.")
 	}
-	if a.client == nil && a.pass == "" {
+	if a.client == nil && a.pass == "" && a.signer == nil {
 		a.mu.Unlock()
 		return errors.New("Сначала войди на сервер.")
 	}
@@ -488,7 +525,7 @@ func (a *installer) retryWait() error {
 		a.mu.Unlock()
 		return errors.New("Подожди, проверяю код.")
 	}
-	if (a.client == nil && a.pass == "") || a.state.Code == "" {
+	if (a.client == nil && a.pass == "" && a.signer == nil) || a.state.Code == "" {
 		a.mu.Unlock()
 		return errors.New("Сначала подключись к серверу.")
 	}
@@ -509,7 +546,7 @@ func (a *installer) installProxy() error {
 		a.mu.Unlock()
 		return errors.New("Подожди, выполняю предыдущий шаг.")
 	}
-	if a.client == nil && a.pass == "" {
+	if a.client == nil && a.pass == "" && a.signer == nil {
 		a.mu.Unlock()
 		return errors.New("Сначала войди на сервер.")
 	}
@@ -630,19 +667,19 @@ func isClosed(c *ssh.Client) bool {
 func (a *installer) needLogin() bool {
 	a.mu.Lock()
 	defer a.mu.Unlock()
-	return a.client == nil && a.pass == ""
+	return a.client == nil && a.pass == "" && a.signer == nil
 }
 
 // alive — соединение для следующего шага. Оборвалось — тихо входим заново с теми же
 // данными (пароль в памяти). Ключ сервера обязан совпасть с запомненным, иначе пароль не уходит.
 func (a *installer) alive(g uint64, note func(string)) (*ssh.Client, error) {
 	a.mu.Lock()
-	c, host, user, pass := a.client, a.host, a.user, a.pass
+	c, host, user, pass, signer := a.client, a.host, a.user, a.pass, a.signer
 	a.mu.Unlock()
 	if c != nil && !isClosed(c) {
 		return c, nil
 	}
-	if host == "" || pass == "" {
+	if host == "" || (pass == "" && signer == nil) {
 		return nil, errLost
 	}
 	if note != nil {
@@ -651,7 +688,7 @@ func (a *installer) alive(g uint64, note func(string)) (*ssh.Client, error) {
 	var nc *ssh.Client
 	var err error
 	for try := 0; try < 3; try++ {
-		nc, err = connect(host, user, pass, func(fp string) error {
+		nc, err = connectWithSigner(host, user, pass, signer, func(fp string) error {
 			if a.known.get(host) == fp {
 				return nil
 			}

@@ -5,6 +5,7 @@ import (
 	"crypto/ed25519"
 	"crypto/rand"
 	"encoding/json"
+	"encoding/pem"
 	"fmt"
 	"net"
 	"os"
@@ -393,6 +394,14 @@ func TestKnownHostsWriteFailure(t *testing.T) {
 // Связь оборвалась между входом и установкой (на телефоне — пока человек в Telegram):
 // установщик должен тихо войти заново и доделать, а не писать «Не встало».
 func TestInstallReconnects(t *testing.T) {
+	testInstallReconnects(t, false)
+}
+
+func TestInstallReconnectsWithKey(t *testing.T) {
+	testInstallReconnects(t, true)
+}
+
+func testInstallReconnects(t *testing.T, useKey bool) {
 	_, priv, _ := ed25519.GenerateKey(rand.Reader)
 	signer, _ := ssh.NewSignerFromKey(priv)
 	config := &ssh.ServerConfig{PasswordCallback: func(meta ssh.ConnMetadata, p []byte) (*ssh.Permissions, error) {
@@ -401,6 +410,32 @@ func TestInstallReconnects(t *testing.T) {
 		}
 		return nil, nil
 	}}
+	var keyPath string
+	if useKey {
+		pub, clientKey, err := ed25519.GenerateKey(rand.Reader)
+		if err != nil {
+			t.Fatal(err)
+		}
+		block, err := ssh.MarshalPrivateKey(clientKey, "test reconnect")
+		if err != nil {
+			t.Fatal(err)
+		}
+		keyPath = t.TempDir() + "/test key"
+		if err := os.WriteFile(keyPath, pem.EncodeToMemory(block), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		allowed, err := ssh.NewPublicKey(pub)
+		if err != nil {
+			t.Fatal(err)
+		}
+		config.PasswordCallback = nil
+		config.PublicKeyCallback = func(meta ssh.ConnMetadata, key ssh.PublicKey) (*ssh.Permissions, error) {
+			if meta.User() != "root" || ssh.FingerprintSHA256(key) != ssh.FingerprintSHA256(allowed) {
+				return nil, fmt.Errorf("bad key")
+			}
+			return nil, nil
+		}
+	}
 	config.AddHostKey(signer)
 	l, err := net.Listen("tcp", "127.0.0.1:0")
 	if err != nil {
@@ -458,7 +493,11 @@ func TestInstallReconnects(t *testing.T) {
 	a := newInstaller()
 	a.known = newKnownHosts(t.TempDir() + "/kh.json")
 	defer a.close()
-	if err := a.login(addr, "root", "test-pass"); err != nil {
+	if useKey {
+		if err := a.loginKey(addr, "root", keyPath, ""); err != nil {
+			t.Fatal(err)
+		}
+	} else if err := a.login(addr, "root", "test-pass"); err != nil {
 		t.Fatal(err)
 	}
 	deadline := time.Now().Add(5 * time.Second)
@@ -496,7 +535,7 @@ func TestInstallReconnects(t *testing.T) {
 		t.Fatal("пароль попал в состояние окна")
 	}
 	a.close()
-	if a.pass != "" {
+	if a.pass != "" || a.signer != nil {
 		t.Fatal("после закрытия пароль остался в памяти")
 	}
 }

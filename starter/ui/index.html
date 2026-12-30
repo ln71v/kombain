@@ -304,7 +304,7 @@ button{transition:filter .12s,transform .12s}button:not(:disabled):active{filter
   </div>
 <div class="content"><h1>Подключаемся к серверу</h1><p class="caption">Введи данные, которые прислал хостер.</p>
 <form id="login-form" autocomplete="off"><label>IP сервера<input id="host" type="text" placeholder="Например, 203.0.113.10" autocomplete="off" spellcheck="false" required></label>
-<input id="user" type="hidden" value="root"><p style="margin:0;font-size:14px;font-weight:700">Логин: <span style="color:#0E6B5C;font-size:15px">root</span></p><label>Пароль<input id="password" type="password" autocomplete="off" required></label></form>
+<input id="user" type="hidden" value="root"><p style="margin:0;font-size:14px;font-weight:700">Логин: <span style="color:#0E6B5C;font-size:15px">root</span></p><label>Пароль / пароль SSH-ключа<input id="password" type="password" autocomplete="off"></label><details><summary>Вход по SSH-ключу</summary><label>Путь к файлу ключа<input id="ssh-key" type="text" autocomplete="off" spellcheck="false" placeholder="C:\Users\user\.ssh\id_ed25519"></label><p class="caption">Если у ключа есть пароль, введи его выше.</p></details></form>
 <p id="pass-note" class="caption">Пароль нигде не сохраняется</p><div class="fingerprint" data-fingerprint hidden></div><div id="login-error" class="message" role="status" hidden></div><div id="login-hostkey" role="alert" hidden style="border:2px solid #B7791F;background:#FFF8E6;color:#5C3D00;border-radius:10px;padding:8px 12px;font-size:13px;line-height:1.4"><div id="hostkey-text" style="white-space:pre-line;overflow-wrap:anywhere"></div><button type="button" id="hostkey-ok" class="primary" style="margin-top:8px">Я переустановил сервер — доверять</button></div><div id="login-port" role="alert" hidden style="border:2px solid #C0392B;background:#FDECEA;color:#8E1B10;border-radius:10px;padding:8px 12px;font-size:13px;line-height:1.4"><b style="font-size:14px">⚠️ Нет связи с сервером — это не твоя ошибка</b><br>Подключение идёт через порт 22 — стандарт для всех серверов. Некоторые провайдеры его блокируют.<br><b>Раздай интернет с телефона</b> и нажми ещё раз. Не помогло — смени сервер или попроси знающего человека сменить порт.</div></div><div class="footer"><button class="secondary" data-go="7">← Назад</button><button id="login-submit" form="login-form" type="submit" class="primary">Подключиться →</button></div></div></section>
 <section class="screen" id="screen-9" hidden><div style="width: 720px; height: 520px; box-sizing: border-box; display: flex; flex-direction: column; background: #FBFAF7; color: #18212B; font-family: 'Manrope', sans-serif; border: 1px solid #E4E1DA; border-radius: 12px; overflow: hidden">
   <div style="height: 48px; flex-shrink: 0; display: flex; align-items: center; justify-content: space-between; padding: 0 20px; border-bottom: 1px solid #E4E1DA; background: #FFFFFF">
@@ -518,7 +518,12 @@ $('ipc-ip').onkeydown=e=>{if(e.key==='Enter'){e.preventDefault();$('ipc-go').onc
 $('login-form').onsubmit=async e=>{
  e.preventDefault();if(localBusy)return;localBusy=true;message('login-error','');$('login-submit').disabled=true;
  let pass=$('password').value;$('password').value='';
- try{await bridge('loginServer',$('host').value,$('user').value,pass);lastPhase='';}
+ try{
+  const key=$('ssh-key').value.trim();
+  if(key) await bridge('loginServerKey',$('host').value,$('user').value,key,pass);
+  else await bridge('loginServer',$('host').value,$('user').value,pass);
+  lastPhase='';
+ }
  catch(err){message('login-error',errorText(err));$('login-submit').textContent='Попробовать ещё раз';$('login-submit').disabled=false;}
  finally{pass='';localBusy=false;}
 };
@@ -573,6 +578,13 @@ function render(s){
 }
 async function poll(){try{if(typeof window.installerState==='function')render(await bridge('installerState'));}finally{setTimeout(poll,350);}}
 poll();
+function fitWindow(){
+ const scale=Math.min(1,window.innerWidth/720,window.innerHeight/520);
+ document.body.style.transformOrigin='top left';
+ document.body.style.transform='scale('+scale+')';
+}
+window.addEventListener('resize',fitWindow);
+fitWindow();
 document.addEventListener('contextmenu',e=>e.preventDefault());
 document.addEventListener('keydown',e=>{if(e.key==='F5'||e.key==='F12'||(e.ctrlKey&&['r','R','p','P','s','S','+','-','0'].includes(e.key)))e.preventDefault();});
 
